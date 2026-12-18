@@ -107,6 +107,20 @@ public abstract class WorldRendererMixin {
             method = "renderWorld",
             at = @At(
                     value = "INVOKE",
+                    target = "Lnet/minecraft/client/render/RenderGlobal;renderAurora(Lnet/minecraft/client/render/camera/ICamera;F)V",
+                    shift = At.Shift.AFTER
+            )
+    )
+    private void distantAdventures$renderDistantAuroras(float partialTicks, long finishTimeNano, CallbackInfo ci) {
+        if (this.mc != null && this.mc.activeCamera != null) {
+            LodManager.getInstance().renderDistantAuroras(this.mc.activeCamera, partialTicks);
+        }
+    }
+
+    @Inject(
+            method = "renderWorld",
+            at = @At(
+                    value = "INVOKE",
                     target = "Lnet/minecraft/client/render/terrain/TerrainRenderer;renderSolidTerrain(F)V",
                     shift = At.Shift.AFTER
             )

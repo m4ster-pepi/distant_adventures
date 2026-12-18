@@ -1,6 +1,12 @@
+gui.options.page.distant_adventures.title=Distant Adventures
+gui.options.page.distant_adventures.category.core=Core & LOD Distances
+gui.options.page.distant_adventures.category.atmosphere=Atmosphere & Sky
+gui.options.page.distant_adventures.category.horizon=Horizon Style & Animations
+gui.options.page.distant_adventures.category.maintenance=Cache & Maintenance
 gui.options.page.video.category.distant_adventures=Distant Adventures (LOD)
 gui.options.distant_adventures.enabled=Enable LODs
 gui.options.distant_adventures.weather_fog_sync=Weather-Synced Fog
+gui.options.distant_adventures.distant_auroras=Distant Biome Auroras
 gui.options.distant_adventures.carousel_anim=Multiplane Carousel Animation
 gui.options.distant_adventures.multiplane_height_boost=Multiplane Height Boost
 gui.options.distant_adventures.voxel_rise_anim=Voxel LOD Rise Animation

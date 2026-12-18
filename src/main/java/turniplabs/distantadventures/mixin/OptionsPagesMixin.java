@@ -3,9 +3,10 @@ package turniplabs.distantadventures.mixin;
 import net.minecraft.client.gui.options.components.BooleanToggleComponent;
 import net.minecraft.client.gui.options.components.FloatSliderComponent;
 import net.minecraft.client.gui.options.components.OptionsCategory;
+import net.minecraft.client.gui.options.data.OptionsPage;
 import net.minecraft.client.gui.options.data.OptionsPages;
-import net.minecraft.core.block.Blocks;
 import net.minecraft.core.item.ItemStack;
+import net.minecraft.core.item.Items;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -18,26 +19,26 @@ import turniplabs.distantadventures.lod.stylized.LowPolyTriangleLodRenderer;
 import turniplabs.distantadventures.lod.stylized.MultiplaneLodRenderer;
 
 /**
- * Injects the "Distant Adventures (LOD)" category into BTA's native Video Options page.
+ * Registers a dedicated top-level "Distant Adventures" {@link OptionsPage} (with the Compass icon)
+ * alongside BTA's native General, Player, Audio, Video, and Controls pages (Issue 24).
  *
- * <p>Exposes the master enable toggle, the embedded interactive radial LOD distance graph
- * ({@link LodDistanceGraphComponent}), weather-synced fog toggle, multiplane carousel and
- * height-boost slider controls, voxel rise animation toggle, and the cache recalculation button.</p>
+ * <p>Organizes the master enable toggle, interactive radial LOD distance graph
+ * ({@link LodDistanceGraphComponent}), atmosphere/aurora toggles, horizon style and animation
+ * controls, and the cache recalculation button into clean native categories.</p>
  */
 @Mixin(value = OptionsPages.class, remap = false)
 public class OptionsPagesMixin {
 
     @Inject(method = "init", at = @At("TAIL"))
     private static void distantadventures_addOptions(CallbackInfo ci) {
-        if (OptionsPages.VIDEO == null) return;
-
-        OptionsCategory category = new OptionsCategory(
-                "gui.options.page.video.category.distant_adventures",
-                new ItemStack(Blocks.GRASS)
+        OptionsPage page = new OptionsPage(
+                "gui.options.page.distant_adventures.title",
+                new ItemStack(Items.TOOL_COMPASS)
         );
 
-        // 1. Master Enable LODs
-        category.withComponent(new BooleanToggleComponent(
+        // 1. Core & LOD Distances
+        OptionsCategory coreCategory = new OptionsCategory("gui.options.page.distant_adventures.category.core");
+        coreCategory.withComponent(new BooleanToggleComponent(
                 "gui.options.distant_adventures.enabled",
                 true,
                 () -> DistantAdventuresConfig.getInstance().enabled,
@@ -47,13 +48,12 @@ public class OptionsPagesMixin {
                     LodManager.getInstance().markAllRegionsDirty();
                 }
         ));
+        coreCategory.withComponent(new LodDistanceGraphComponent());
+        page.withComponent(coreCategory);
 
-        // 2. Embedded Interactive Radial LOD Distance Graph & Presets UI (Issue 14)
-        // Replaces all redundant distance, ring count, flat ocean, and ocean blend sliders!
-        category.withComponent(new LodDistanceGraphComponent());
-
-        // 3. Weather-Synced Dynamic Fog Toggle (Issue 15: ON = Weather Sync, OFF = Always Slight Fog Max Range)
-        category.withComponent(new BooleanToggleComponent(
+        // 2. Atmosphere & Sky
+        OptionsCategory atmosphereCategory = new OptionsCategory("gui.options.page.distant_adventures.category.atmosphere");
+        atmosphereCategory.withComponent(new BooleanToggleComponent(
                 "gui.options.distant_adventures.weather_fog_sync",
                 true,
                 () -> DistantAdventuresConfig.getInstance().weatherFogSync,
@@ -62,9 +62,20 @@ public class OptionsPagesMixin {
                     DistantAdventuresConfig.getInstance().save();
                 }
         ));
+        atmosphereCategory.withComponent(new BooleanToggleComponent(
+                "gui.options.distant_adventures.distant_auroras",
+                true,
+                () -> DistantAdventuresConfig.getInstance().distantAuroras,
+                val -> {
+                    DistantAdventuresConfig.getInstance().distantAuroras = val;
+                    DistantAdventuresConfig.getInstance().save();
+                }
+        ));
+        page.withComponent(atmosphereCategory);
 
-        // 4. Multiplane Carousel Sinking/Rising Animation
-        category.withComponent(new BooleanToggleComponent(
+        // 3. Horizon Style & Animations
+        OptionsCategory horizonCategory = new OptionsCategory("gui.options.page.distant_adventures.category.horizon");
+        horizonCategory.withComponent(new BooleanToggleComponent(
                 "gui.options.distant_adventures.carousel_anim",
                 true,
                 () -> DistantAdventuresConfig.getInstance().multiplaneCarouselAnimation,
@@ -73,10 +84,7 @@ public class OptionsPagesMixin {
                     DistantAdventuresConfig.getInstance().save();
                 }
         ));
-
-        // 5. Multiplane Distance Height Boost slider (0% = OFF / pure 1:1 terrain height, 100% = full distant exaggeration)
-        // Applied live via GPU uniform uHeightBoostAmount so dragging the slider updates smoothly with zero stall.
-        category.withComponent(new FloatSliderComponent(
+        horizonCategory.withComponent(new FloatSliderComponent(
                 "gui.options.distant_adventures.multiplane_height_boost",
                 1.0f,
                 0.0f,
@@ -90,9 +98,7 @@ public class OptionsPagesMixin {
                 },
                 val -> (val <= 0.005f) ? "OFF" : (Math.round(val * 100.0f) + "%")
         ));
-
-        // 6. Voxel LOD Smooth Rise/Sink Animation
-        category.withComponent(new BooleanToggleComponent(
+        horizonCategory.withComponent(new BooleanToggleComponent(
                 "gui.options.distant_adventures.voxel_rise_anim",
                 true,
                 () -> DistantAdventuresConfig.getInstance().voxelLodRiseAnimation,
@@ -101,9 +107,7 @@ public class OptionsPagesMixin {
                     DistantAdventuresConfig.getInstance().save();
                 }
         ));
-
-        // 7. Distant 2D Billboard Sapling Trees (for Multiplane & Low-Poly horizons)
-        category.withComponent(new BooleanToggleComponent(
+        horizonCategory.withComponent(new BooleanToggleComponent(
                 "gui.options.distant_adventures.billboard_trees",
                 true,
                 () -> DistantAdventuresConfig.getInstance().billboardTreeLods,
@@ -116,14 +120,17 @@ public class OptionsPagesMixin {
                     }
                 }
         ));
+        page.withComponent(horizonCategory);
 
-        // 8. "Apply & Recalculate LODs" Action Button (Nukes cache and recalculates from real world & seed)
-        category.withComponent(new ActionButtonComponent(
+        // 4. Cache & Maintenance
+        OptionsCategory maintenanceCategory = new OptionsCategory("gui.options.page.distant_adventures.category.maintenance");
+        maintenanceCategory.withComponent(new ActionButtonComponent(
                 "gui.options.distant_adventures.apply_label",
                 "gui.options.distant_adventures.apply_button",
                 () -> LodManager.getInstance().nukeAndRecalculate()
         ));
+        page.withComponent(maintenanceCategory);
 
-        OptionsPages.VIDEO.withComponent(category);
+        OptionsPages.register(page);
     }
 }

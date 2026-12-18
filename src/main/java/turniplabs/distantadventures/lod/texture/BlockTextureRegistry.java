@@ -888,9 +888,15 @@ public class BlockTextureRegistry {
             GL41.glTexParameteri(GL41.GL_TEXTURE_2D, GL41.GL_TEXTURE_MAG_FILTER, GL41.GL_NEAREST);
             GL41.glTexParameteri(GL41.GL_TEXTURE_2D, GL41.GL_TEXTURE_WRAP_S, GL41.GL_CLAMP_TO_EDGE);
             GL41.glTexParameteri(GL41.GL_TEXTURE_2D, GL41.GL_TEXTURE_WRAP_T, GL41.GL_CLAMP_TO_EDGE);
-            // Pre-allocate full MAX_ENTRIES height so incremental sub-uploads never reallocate VRAM
-            GL41.glTexImage2D(GL41.GL_TEXTURE_2D, 0, GL41.GL_RGBA32F, LUT_WIDTH, MAX_ENTRIES, 0,
-                    GL41.GL_RGBA, GL41.GL_FLOAT, (FloatBuffer) null);
+            // Pre-allocate and ZERO-INITIALIZE full MAX_ENTRIES height so unused rows never contain
+            // uninitialized GPU VRAM / NaN floats and incremental sub-uploads never reallocate VRAM.
+            FloatBuffer zeroBuf = MemoryUtil.memCallocFloat(LUT_WIDTH * MAX_ENTRIES * 4);
+            try {
+                GL41.glTexImage2D(GL41.GL_TEXTURE_2D, 0, GL41.GL_RGBA32F, LUT_WIDTH, MAX_ENTRIES, 0,
+                        GL41.GL_RGBA, GL41.GL_FLOAT, zeroBuf);
+            } finally {
+                MemoryUtil.memFree(zeroBuf);
+            }
             GL41.glBindTexture(GL41.GL_TEXTURE_2D, 0);
             lutDirty = true;
             uploadedEntryCount = 0;

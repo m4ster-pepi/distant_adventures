@@ -474,6 +474,7 @@ public class LodDistanceGraphComponent extends Gui implements OptionsComponent {
                 break;
             }
             case MULTIPLANE: {
+                boolean wasHorActive = isHorizonActive();
                 int innerBound = Math.max(vanillaCh, subCh);
                 if (snappedCh <= innerBound + 2) {
                     horCh = subCh;
@@ -484,6 +485,10 @@ public class LodDistanceGraphComponent extends Gui implements OptionsComponent {
                     horCh = snappedCh;
                     if (!isLowPolyMode() && cfg.multiplaneRings <= 0) {
                         cfg.multiplaneRings = 8;
+                    }
+                    // Issue 18: Auto-enable Flat Ocean when expanding Horizon from an inactive state (e.g. after Only Voxels)
+                    if (!wasHorActive || dragWasOnlyVoxels) {
+                        cfg.flatOceanEnabled = true;
                     }
                 }
                 break;
@@ -881,10 +886,14 @@ public class LodDistanceGraphComponent extends Gui implements OptionsComponent {
         drawStringShadow(font, "Style", x + rx + 9, y + ry + 2, 0xE0E0E0);
         addAndDrawMiniButton(font, x, y, rx + w - 58, ry, 58, miniH, lowPoly ? "Low-Poly" : "Multiplane",
                 true, COL_MULTI_EDGE, () -> {
+                    boolean wasHorActive = isHorizonActive();
                     cfg.horizonStyle = lowPoly ? DistantAdventuresConfig.HORIZON_MULTIPLANE : DistantAdventuresConfig.HORIZON_LOW_POLY;
                     if (cfg.horizonStyle == DistantAdventuresConfig.HORIZON_MULTIPLANE && cfg.multiplaneRings <= 0
                             && getHorizonChunks() > Math.max(getVanillaChunks(), getSubChunks()) + 1) {
                         cfg.multiplaneRings = 8;
+                    }
+                    if (!wasHorActive && isHorizonActive()) {
+                        cfg.flatOceanEnabled = true;
                     }
                     commitLive(true);
                 }, relMouseX, relMouseY, mouseValid);
@@ -1026,6 +1035,7 @@ public class LodDistanceGraphComponent extends Gui implements OptionsComponent {
         if (delta > 0 && !isHorizonActive()) {
             horCh = Math.min(256, inner + 32);
             if (!isLowPolyMode() && cfg.multiplaneRings < 3) cfg.multiplaneRings = 8;
+            cfg.flatOceanEnabled = true;
         } else {
             int next = Math.max(0, Math.min(256, horCh + delta));
             if (next <= inner + 2) {
@@ -1050,6 +1060,7 @@ public class LodDistanceGraphComponent extends Gui implements OptionsComponent {
                 int inner = Math.max(getVanillaChunks(), getSubChunks());
                 cfg.maxRenderDistance = Math.min(256, Math.max(getHorizonChunks(), inner + 32)) * 16;
                 cfg.multiplaneRings = 6;
+                cfg.flatOceanEnabled = true;
             } else {
                 cfg.multiplaneRings = Math.min(16, Math.max(3, cfg.multiplaneRings + delta));
             }
@@ -1070,6 +1081,7 @@ public class LodDistanceGraphComponent extends Gui implements OptionsComponent {
             int inner = Math.max(getVanillaChunks(), getSubChunks());
             cfg.maxRenderDistance = Math.min(256, Math.max(getHorizonChunks(), inner + 32)) * 16;
             cfg.lowPolyDensity = 3;
+            cfg.flatOceanEnabled = true;
         } else {
             cfg.lowPolyDensity = Math.max(1, Math.min(7, cfg.lowPolyDensity + delta));
         }

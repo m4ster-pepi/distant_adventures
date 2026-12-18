@@ -17,6 +17,7 @@ import turniplabs.distantadventures.lod.shader.LodWaterShader;
 import java.nio.ByteBuffer;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Distant 3D Flat Ocean LOD &amp; Pre-Sky Ocean Transition Wall renderer.
@@ -65,10 +66,12 @@ public class FlatOceanLodRenderer {
     private double lastSnapX = Double.NaN;
     private double lastSnapZ = Double.NaN;
     private int lastMaxDistance = -1;
+    private int uploadedMaxDistance = -1;
     private float lastInnerRadius = -1.0f;
     private float lastOuterRadius = -1.0f;
     private volatile boolean isBuilding = false;
     private volatile boolean isDirty = true;
+    private final AtomicLong buildGeneration = new AtomicLong(0L);
 
     private final ExecutorService buildExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "DistantAdventures-FlatOceanWorker");
@@ -86,14 +89,18 @@ public class FlatOceanLodRenderer {
         final int vertexCount;
         final double snapX;
         final double snapZ;
+        final int builtMaxDist;
         final long sessionId;
+        final long generation;
 
-        BuiltOcean(ByteBuffer buffer, int vertexCount, double snapX, double snapZ, long sessionId) {
+        BuiltOcean(ByteBuffer buffer, int vertexCount, double snapX, double snapZ, int builtMaxDist, long sessionId, long generation) {
             this.buffer = buffer;
             this.vertexCount = vertexCount;
             this.snapX = snapX;
             this.snapZ = snapZ;
+            this.builtMaxDist = builtMaxDist;
             this.sessionId = sessionId;
+            this.generation = generation;
         }
 
         void free() {
@@ -134,7 +141,7 @@ public class FlatOceanLodRenderer {
         boolean moved = Double.isNaN(lastSnapX) || snapX != lastSnapX || snapZ != lastSnapZ;
         // Shader clips dynamically to exact uInnerRadius/uOuterRadius every frame; only rebuild mesh on large shifts (>= 96m)
         boolean radiusChanged = Math.abs(innerRadius - lastInnerRadius) >= 96.0f || Math.abs(outerRadius - lastOuterRadius) >= 96.0f;
-        boolean distChanged = maxDist != lastMaxDistance || radiusChanged;
+        boolean distChanged = maxDist != lastMaxDistance || maxDist != uploadedMaxDistance || radiusChanged;
 
         if ((moved || distChanged || isDirty) && !isBuilding) {
             isBuilding = true;
@@ -145,13 +152,14 @@ public class FlatOceanLodRenderer {
             lastInnerRadius = innerRadius;
             lastOuterRadius = outerRadius;
             final long sessionId = LodManager.getInstance().getWorldSessionId();
+            final long gen = buildGeneration.get();
 
             buildExecutor.submit(() -> {
                 try {
-                    if (sessionId != LodManager.getInstance().getWorldSessionId()) return;
-                    BuiltOcean ocean = buildMesh(snapX, snapZ, innerRadius, outerRadius, maxDist, sessionId);
+                    if (sessionId != LodManager.getInstance().getWorldSessionId() || gen != buildGeneration.get()) return;
+                    BuiltOcean ocean = buildMesh(snapX, snapZ, innerRadius, outerRadius, maxDist, sessionId, gen);
                     if (ocean != null) {
-                        if (sessionId == LodManager.getInstance().getWorldSessionId()) {
+                        if (sessionId == LodManager.getInstance().getWorldSessionId() && gen == buildGeneration.get()) {
                             setPendingUpload(ocean);
                         } else {
                             ocean.free();
@@ -173,7 +181,7 @@ public class FlatOceanLodRenderer {
         return (Math.min(255, r) << 16) | (Math.min(255, g) << 8) | Math.min(255, b);
     }
 
-    public BuiltOcean buildMesh(double snapX, double snapZ, float innerRadius, float outerRadius, int maxDist, long sessionId) {
+    public BuiltOcean buildMesh(double snapX, double snapZ, float innerRadius, float outerRadius, int maxDist, long sessionId, long generation) {
         ByteBuffer buf = DIRECT_BUFFER.get();
         buf.clear();
 
@@ -182,9 +190,10 @@ public class FlatOceanLodRenderer {
         float yTop = (float) seaLevel - 0.125f;
         float yBot = 0.0f;
 
-        // Start mesh generously inside innerRadius so 128m snap grid + 96m radius hysteresis never expose an ocean hole
+        // Start mesh generously inside innerRadius and pad maxRadius beyond maxDist + snap-grid diagonal (~181m) + fade margin
+        // so the 128m-snapped ocean prism NEVER ends short of the camera-centered horizon in any direction (Issue 18)!
         double minRadius = Math.max(16.0, (double) innerRadius - 192.0);
-        double maxRadius = Math.max(minRadius + 64.0, (double) maxDist);
+        double maxRadius = Math.max(minRadius + 64.0, (double) maxDist + SNAP_GRID * 1.5 + 128.0);
 
         double[] radii = new double[NUM_OCEAN_RINGS];
         double ratio = Math.pow(maxRadius / minRadius, 1.0 / (NUM_OCEAN_RINGS - 1));
@@ -309,7 +318,7 @@ public class FlatOceanLodRenderer {
         ByteBuffer finalBuf = MemoryUtil.memAlloc(buf.remaining());
         finalBuf.put(buf);
         finalBuf.flip();
-        return new BuiltOcean(finalBuf, vertices, snapX, snapZ, sessionId);
+        return new BuiltOcean(finalBuf, vertices, snapX, snapZ, maxDist, sessionId, generation);
     }
 
     /**
@@ -450,6 +459,7 @@ public class FlatOceanLodRenderer {
         renderTransitionWall(camX, camY, camZ, outerRadius, (float) seaLevel - 0.125f, yBot, waterShader, lightRgb, undergroundAlpha);
 
         GLRenderer.disableState(net.minecraft.client.render.renderer.State.BLEND);
+        GL41.glUseProgram(0);
         GLRenderer.popFrame();
 
         this.transitionWallRenderedThisFrame = true;
@@ -522,11 +532,12 @@ public class FlatOceanLodRenderer {
         double snapX = Math.floor(camX / SNAP_GRID) * SNAP_GRID;
         double snapZ = Math.floor(camZ / SNAP_GRID) * SNAP_GRID;
 
-        // Check session & non-blocking async build
+        // Check session, build generation & non-blocking async build
         BuiltOcean pending = takePendingUpload();
         if (pending != null) {
             try {
-                if (pending.sessionId == LodManager.getInstance().getWorldSessionId()) {
+                if (pending.sessionId == LodManager.getInstance().getWorldSessionId()
+                        && pending.generation == buildGeneration.get()) {
                     uploadGpu(pending);
                 }
             } finally {
@@ -545,6 +556,7 @@ public class FlatOceanLodRenderer {
         // Exact match with vanilla BTA 14/16 fluid surface height & translucent voxel water (seaLevel - 0.125f)
         float yTop = (float) seaLevel - 0.125f;
         float yBot = 0.0f;
+        boolean voxelsActive = cfg.isVoxelLodActive(vanillaRadius);
 
         GLRenderer.pushFrame();
         GLRenderer.enableState(net.minecraft.client.render.renderer.State.DEPTH_TEST);
@@ -557,7 +569,8 @@ public class FlatOceanLodRenderer {
         GLRenderer.setShader(activeShader);
         waterShader.bind();
 
-        float oceanMaxRadius = (float) Math.max(outerRadius + 32.0f, (double) maxDist);
+        // Pad shader outer clip by +48m so the 48m edge fade sits outside the outermost horizon terrain (Issue 18)
+        float oceanMaxRadius = (float) Math.max(outerRadius + 64.0f, (double) maxDist + 48.0);
         waterShader.uniformFloat("uInnerRadius", innerRadius);
         waterShader.uniformFloat("uOuterRadius", outerRadius);
         waterShader.uniformFloat("uMaxRadius", oceanMaxRadius);
@@ -590,6 +603,16 @@ public class FlatOceanLodRenderer {
         }
 
         // 2. Draw main 3D ocean volume (horizontal water top faces, bottom faces, horizon boundary)
+        // Issue 20 (Horizon-only mode quick fix): when Voxel LODs are OFF, Flat Ocean overlaps loaded vanilla chunks
+        // at coplanar Y = seaLevel - 0.125f. Using strict LESS + positive polygon offset + depthMask(false) lets
+        // hardware depth testing cleanly reject Flat Ocean wherever vanilla water already drew, eliminating Z-fighting!
+        if (!voxelsActive) {
+            GLRenderer.setDepthFunc(net.minecraft.client.render.renderer.CompareFunc.LESS);
+            GLRenderer.setDepthMask(false);
+            GLRenderer.enableState(net.minecraft.client.render.renderer.State.POLYGON_OFFSET_FILL);
+            GLRenderer.setPolygonOffset(1.0f, 2.0f);
+        }
+
         GLRenderer.modelM4f().identity().translate((float) -camX, (float) -camY, (float) -camZ);
         GLRenderer.globalSetUniforms(activeShader);
 
@@ -598,7 +621,12 @@ public class FlatOceanLodRenderer {
         GL41.glBindVertexArray(0);
         GLRenderer.modelM4f().identity();
 
+        if (!voxelsActive) {
+            GLRenderer.disableState(net.minecraft.client.render.renderer.State.POLYGON_OFFSET_FILL);
+            GLRenderer.setDepthMask(true);
+        }
         GLRenderer.disableState(net.minecraft.client.render.renderer.State.BLEND);
+        GL41.glUseProgram(0);
         GLRenderer.popFrame();
     }
 
@@ -632,6 +660,7 @@ public class FlatOceanLodRenderer {
         GL41.glBindBuffer(GL41.GL_ARRAY_BUFFER, 0);
 
         this.vertexCount = ocean.vertexCount;
+        this.uploadedMaxDistance = ocean.builtMaxDist;
         LOGGER.debug("Distant Adventures: Uploaded flat ocean plane ({} vertices, {} KB)",
                 this.vertexCount, (this.vertexCount * stride) / 1024);
     }
@@ -660,16 +689,20 @@ public class FlatOceanLodRenderer {
             wallVao = 0;
         }
         wallVertexCount = 0;
+        uploadedMaxDistance = -1;
         lastWallChunkX = Integer.MIN_VALUE;
         lastWallChunkZ = Integer.MIN_VALUE;
         transitionWallRenderedThisFrame = false;
+        buildGeneration.incrementAndGet();
         setPendingUpload(null);
     }
 
     public void invalidateAndRebuild() {
+        buildGeneration.incrementAndGet();
         this.lastSnapX = Double.NaN;
         this.lastSnapZ = Double.NaN;
         this.lastMaxDistance = -1;
+        this.uploadedMaxDistance = -1;
         this.lastInnerRadius = -1.0f;
         this.lastOuterRadius = -1.0f;
         this.isDirty = true;

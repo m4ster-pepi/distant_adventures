@@ -72,8 +72,9 @@ public class DistantAdventuresConfig {
     public boolean dynamicDayNightLighting = true;
     public boolean treeLodsEnabled = true;
 
-    // Fog & Weather Sync (Issue 15)
+    // Fog & Weather Sync (Issue 15) & Distant Night Auroras (Issue 23)
     public boolean weatherFogSync = true; // true: sync fog smoothly with BTA weather (Slight -> Real Render Distance); false: always Slight Fog (max range)
+    public boolean distantAuroras = true; // Renders distant night-sky auroras above cold biomes across the observable LOD horizon
 
     // Advanced & System
     public int workerThreads = Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors() - 1));
@@ -144,6 +145,7 @@ public class DistantAdventuresConfig {
             dynamicDayNightLighting = Boolean.parseBoolean(props.getProperty("dynamicDayNightLighting", "true"));
             treeLodsEnabled = Boolean.parseBoolean(props.getProperty("treeLodsEnabled", "true"));
             weatherFogSync = Boolean.parseBoolean(props.getProperty("weatherFogSync", "true"));
+            distantAuroras = Boolean.parseBoolean(props.getProperty("distantAuroras", "true"));
 
             workerThreads = Integer.parseInt(props.getProperty("workerThreads", String.valueOf(workerThreads)));
             diskCacheEnabled = Boolean.parseBoolean(props.getProperty("diskCacheEnabled", "true"));
@@ -196,6 +198,7 @@ public class DistantAdventuresConfig {
             props.setProperty("dynamicDayNightLighting", String.valueOf(dynamicDayNightLighting));
             props.setProperty("treeLodsEnabled", String.valueOf(treeLodsEnabled));
             props.setProperty("weatherFogSync", String.valueOf(weatherFogSync));
+            props.setProperty("distantAuroras", String.valueOf(distantAuroras));
 
             props.setProperty("workerThreads", String.valueOf(workerThreads));
             props.setProperty("diskCacheEnabled", String.valueOf(diskCacheEnabled));

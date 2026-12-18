@@ -988,6 +988,7 @@ public class MultiplaneLodRenderer {
         }
 
         GLRenderer.modelM4f().identity();
+        GL41.glUseProgram(0);
         GLRenderer.popFrame();
     }
 

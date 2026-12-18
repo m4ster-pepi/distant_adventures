@@ -47,6 +47,7 @@ import turniplabs.distantadventures.lod.shader.LodSolidShader;
 import turniplabs.distantadventures.lod.shader.LodWaterShader;
 import turniplabs.distantadventures.lod.storage.LodDiskCache;
 import turniplabs.distantadventures.lod.stylized.FastTerrainSampler;
+import turniplabs.distantadventures.lod.stylized.DistantAuroraLodRenderer;
 import turniplabs.distantadventures.lod.stylized.FlatOceanLodRenderer;
 import turniplabs.distantadventures.lod.stylized.LowPolyTriangleLodRenderer;
 import turniplabs.distantadventures.lod.stylized.MultiplaneLodRenderer;
@@ -330,6 +331,7 @@ public class LodManager {
         MultiplaneLodRenderer.getInstance().invalidateAndRebuild();
         LowPolyTriangleLodRenderer.getInstance().invalidateAndRebuild();
         FlatOceanLodRenderer.getInstance().invalidateAndRebuild();
+        DistantAuroraLodRenderer.getInstance().invalidateAndRebuild();
     }
 
     public float getFarClipPlane() {
@@ -895,6 +897,7 @@ public class LodManager {
         MultiplaneLodRenderer.getInstance().markDirty();
         LowPolyTriangleLodRenderer.getInstance().markDirty();
         FlatOceanLodRenderer.getInstance().markDirty();
+        DistantAuroraLodRenderer.getInstance().markDirty();
 
         double spawnX = (player != null) ? player.x : (world.getSpawnPoint() != null ? world.getSpawnPoint().x : 0.0);
         double spawnZ = (player != null) ? player.z : (world.getSpawnPoint() != null ? world.getSpawnPoint().z : 0.0);
@@ -1105,7 +1108,7 @@ public class LodManager {
             float vRad = (float) vanillaRadiusBlocks;
             float voxelOuter = voxelsActive
                     ? Math.max(vRad, (float) config.conventionalLodDistance - 64.0f)
-                    : Math.max(32.0f, vRad - config.oceanOverlapBufferChunks * 16.0f);
+                    : Math.max(32.0f, vRad - 4.0f);
             float blendW = Math.min(Math.max(48.0f, (float) config.oceanBlendWidth), Math.max(32.0f, voxelOuter - Math.max(16.0f, vRad * 0.5f)));
             float innerR = Math.max(vRad * 0.5f, voxelOuter - blendW);
 
@@ -1455,6 +1458,7 @@ public class LodManager {
         MultiplaneLodRenderer.getInstance().markDirty();
         LowPolyTriangleLodRenderer.getInstance().markDirty();
         FlatOceanLodRenderer.getInstance().markDirty();
+        DistantAuroraLodRenderer.getInstance().markDirty();
         FastTerrainSampler.getInstance().clear();
     }
 
@@ -1504,6 +1508,7 @@ public class LodManager {
         MultiplaneLodRenderer.getInstance().delete();
         LowPolyTriangleLodRenderer.getInstance().delete();
         FlatOceanLodRenderer.getInstance().delete();
+        DistantAuroraLodRenderer.getInstance().delete();
 
         for (LodRegion region : regionMap.values()) {
             region.delete();
@@ -1556,6 +1561,7 @@ public class LodManager {
         MultiplaneLodRenderer.getInstance().invalidateAndRebuild();
         LowPolyTriangleLodRenderer.getInstance().invalidateAndRebuild();
         FlatOceanLodRenderer.getInstance().invalidateAndRebuild();
+        DistantAuroraLodRenderer.getInstance().invalidateAndRebuild();
 
         if (isActiveDimension()) {
             FastTerrainSampler.getInstance().setWorld(currentWorld);
@@ -1656,9 +1662,11 @@ public class LodManager {
         float convDist = (float) config.conventionalLodDistance;
 
         boolean voxelCoversBeyondVanilla = convDist > vanillaRadius + 80.0f;
+        // Issue 20: When Voxel LODs are OFF (Horizon-only mode), anchor staticOuter tightly to the uncompiled vanilla
+        // chunk frontier instead of pulling the opaque pre-sky transition wall deep inside loaded shallow oceans!
         float staticOuter = voxelCoversBeyondVanilla
                 ? Math.max(vanillaRadius + 16.0f, convDist - 64.0f)
-                : Math.max(minHole + 16.0f, vanillaRadius - bufferBlocks);
+                : Math.max(minHole + 16.0f, vanillaRadius - 4.0f);
 
         long now = System.currentTimeMillis();
         if (adaptiveOuterRadius < 0.0f) {
@@ -1737,7 +1745,7 @@ public class LodManager {
                     }
                 }
                 if (foundUnrenderedCloser) {
-                    targetOuter = Math.min(staticOuter, (float) Math.sqrt(closestUnrenderedSq) - 6.0f);
+                    targetOuter = Math.min(staticOuter, (float) Math.sqrt(closestUnrenderedSq) - 2.0f);
                 }
                 targetOuter = Math.max(minHole + 16.0f, Math.min(staticOuter, targetOuter));
             }
@@ -1815,11 +1823,36 @@ public class LodManager {
     }
 
     /**
-     * Restores BTA's expected OpenGL texture unit state after LOD rendering!
-     * CRITICAL: BTA's LightmapHelper binds its 16x16 lightmap on GL_TEXTURE1 once before rendering terrain & entities.
-     * Leaving GL_TEXTURE1 bound to another texture causes entities in rendered chunks to render abnormally bright at night!
+     * Restores BTA's expected OpenGL texture unit &amp; shader program state after LOD rendering!
+     * CRITICAL (Issue 19): BTA 8.0.1's world shaders (TERRAIN, ITEM, PARTICLE) expect all 4 units:
+     *   GL_TEXTURE0 = worldAtlas.colorTexture (colortex)
+     *   GL_TEXTURE1 = LightmapHelper.lightmapTexture (lighttex)
+     *   GL_TEXTURE2 = worldAtlas "emissive" layer (emissivetex)
+     *   GL_TEXTURE3 = worldAtlas "maskColor" layer (colormasktex)
+     * Clobbering GL_TEXTURE2 with a custom LUT or readiness texture causes Shaders.ITEM to sample
+     * garbage emissive rows on held items (dark flickering stripes!). We bind custom LUTs on units 4+
+     * AND explicitly restore units 0..3 + active unit GL_TEXTURE0 + glUseProgram(0) here.
      */
     private void restoreBtaGlTextureState() {
+        GL41.glUseProgram(0);
+        if (TextureRegistry.worldAtlas != null) {
+            if (TextureRegistry.worldAtlas.layerTextureMap != null) {
+                Texture emissiveTex = TextureRegistry.worldAtlas.layerTextureMap.get("emissive");
+                if (emissiveTex != null) {
+                    GL41.glActiveTexture(GL41.GL_TEXTURE2);
+                    GL41.glBindTexture(GL41.GL_TEXTURE_2D, emissiveTex.id());
+                }
+                Texture maskTex = TextureRegistry.worldAtlas.layerTextureMap.get("maskColor");
+                if (maskTex != null) {
+                    GL41.glActiveTexture(GL41.GL_TEXTURE3);
+                    GL41.glBindTexture(GL41.GL_TEXTURE_2D, maskTex.id());
+                }
+            }
+            if (TextureRegistry.worldAtlas.colorTexture != null) {
+                GL41.glActiveTexture(GL41.GL_TEXTURE0);
+                GL41.glBindTexture(GL41.GL_TEXTURE_2D, TextureRegistry.worldAtlas.colorTexture.id());
+            }
+        }
         LightmapHelper lmHelper = LightmapHelper.instance;
         if (lmHelper != null && lmHelper.lightmapTexture > 0) {
             lmHelper.enableLightmapRendering(); // Binds lightmapTexture on GL_TEXTURE1 and resets active unit to GL_TEXTURE0
@@ -1829,18 +1862,19 @@ public class LodManager {
     }
 
     /**
-     * Binds all shared pass-level textures & uniforms for LodSolidShader ONCE per pass (zero per-region rebinding!).
-     * Texture unit layout matches BTA's own convention:
+     * Binds all shared pass-level textures &amp; uniforms for LodSolidShader ONCE per pass (zero per-region rebinding!).
+     * Texture unit layout strictly respects BTA's reserved units 0..3:
      *   Unit 0: Terrain Atlas (uTerrainTexture)
-     *   Unit 1: Live BTA 16x16 Lightmap (uLightMap) — NEVER clobbers BTA's lightmap unit!
-     *   Unit 2: Universal GPU Block LUT (uBlockLut)
+     *   Unit 1: Live BTA 16x16 Lightmap (uLightMap)
+     *   Unit 2: RESERVED by BTA for worldAtlas "emissive" layer (NEVER overwritten!)
      *   Unit 3: Color Mask Layer (uColorMaskTexture)
+     *   Unit 4: Universal GPU Block LUT (uBlockLut)
      */
     private void bindSolidShaderSharedState(LodSolidShader solidShader, float[] lightRgb, boolean translucentPass,
                                             float waterFadeInner, float waterFadeOuter, boolean bindTextures, boolean isFastOpaque) {
         if (bindTextures) {
-            // Sync LUT first on GL_TEXTURE2 (never touches GL_TEXTURE0/GL_TEXTURE1!)
-            GL41.glActiveTexture(GL41.GL_TEXTURE2);
+            // Sync LUT on GL_TEXTURE4 (never touches BTA's reserved GL_TEXTURE0..GL_TEXTURE3!)
+            GL41.glActiveTexture(GL41.GL_TEXTURE4);
             int lutTexId = BlockTextureRegistry.getInstance().ensureGpuLutSynced();
 
             if (TextureRegistry.worldAtlas != null && TextureRegistry.worldAtlas.colorTexture != null) {
@@ -1854,9 +1888,6 @@ public class LodManager {
                 GL41.glBindTexture(GL41.GL_TEXTURE_2D, lmHelper.lightmapTexture);
             }
 
-            GL41.glActiveTexture(GL41.GL_TEXTURE2);
-            GL41.glBindTexture(GL41.GL_TEXTURE_2D, lutTexId);
-
             if (TextureRegistry.worldAtlas != null && TextureRegistry.worldAtlas.layerTextureMap != null) {
                 Texture maskTex = TextureRegistry.worldAtlas.layerTextureMap.get("maskColor");
                 if (maskTex != null) {
@@ -1864,6 +1895,9 @@ public class LodManager {
                     GL41.glBindTexture(GL41.GL_TEXTURE_2D, maskTex.id());
                 }
             }
+
+            GL41.glActiveTexture(GL41.GL_TEXTURE4);
+            GL41.glBindTexture(GL41.GL_TEXTURE_2D, lutTexId);
             GL41.glActiveTexture(GL41.GL_TEXTURE0);
         }
 
@@ -1877,7 +1911,7 @@ public class LodManager {
         boolean hasLm = (lmHelper != null && lmHelper.lightmapTexture > 0);
         if (hasLm) solidShader.uniformInt("uLightMap", 1);
         solidShader.uniformInt("uHasLightMap", hasLm ? 1 : 0);
-        solidShader.uniformInt("uBlockLut", 2);
+        solidShader.uniformInt("uBlockLut", 4);
 
         boolean hasMask = (TextureRegistry.worldAtlas != null && TextureRegistry.worldAtlas.layerTextureMap != null
                 && TextureRegistry.worldAtlas.layerTextureMap.get("maskColor") != null);
@@ -2056,8 +2090,8 @@ public class LodManager {
             GLRenderer.setLightMapStrength(0.0f);
             GLRenderer.setAlphaTest(0.0f);
 
-            GL41.glEnable(GL41.GL_POLYGON_OFFSET_FILL);
-            GL41.glPolygonOffset(2.0f, 2.0f);
+            GLRenderer.enableState(State.POLYGON_OFFSET_FILL);
+            GLRenderer.setPolygonOffset(2.0f, 2.0f);
 
             boolean curSmooth = GameSettings.AMBIENT_OCCLUSION != null
                     && Boolean.TRUE.equals(GameSettings.AMBIENT_OCCLUSION.value);
@@ -2195,7 +2229,8 @@ public class LodManager {
             }
 
             renderedRegionsLastFrame = nearMaskedRegionsThisFrame.size() + fastOpaqueRegionsThisFrame.size();
-            GL41.glDisable(GL41.GL_POLYGON_OFFSET_FILL);
+            GLRenderer.disableState(State.POLYGON_OFFSET_FILL);
+            GL41.glUseProgram(0);
             GLRenderer.popFrame();
         }
 
@@ -2225,6 +2260,20 @@ public class LodManager {
         updateAdaptiveOceanRadii(camX, camZ);
 
         FlatOceanLodRenderer.getInstance().renderTransitionWallStandalone(camera, partialTicks, this.adaptiveOuterRadius);
+        restoreBtaGlTextureState();
+    }
+
+    /**
+     * Post-aurora sky pass (Issue 23): Renders distant night-sky auroras over cold biomes across
+     * the observable LOD horizon, immediately after vanilla {@code RenderGlobal.renderAurora} and
+     * before terrain/LODs so distant mountains cleanly silhouette in front of low-horizon curtains.
+     */
+    public void renderDistantAuroras(ICamera camera, float partialTicks) {
+        if (!isActiveForRendering() || !config.distantAuroras || camera == null) return;
+        updateUndergroundVisibility(camera, partialTicks);
+        if (this.undergroundVisibility <= 0.02f) return;
+
+        DistantAuroraLodRenderer.getInstance().render(camera, partialTicks);
         restoreBtaGlTextureState();
     }
 
@@ -2272,8 +2321,8 @@ public class LodManager {
                 float fadeOut = config.flatOceanEnabled ? outerRadius : 0.0f;
                 bindSolidShaderSharedState(solidShader, lightRgb, true, fadeIn, fadeOut, true, false);
 
-                GL41.glEnable(GL41.GL_POLYGON_OFFSET_FILL);
-                GL41.glPolygonOffset(0.5f, 2.0f);
+                GLRenderer.enableState(State.POLYGON_OFFSET_FILL);
+                GLRenderer.setPolygonOffset(0.5f, 2.0f);
 
                 // Draw translucent regions far-to-near (reverse of near-to-far translucentRegionsThisFrame) for clean alpha compositing
                 for (int i = translucentRegionsThisFrame.size() - 1; i >= 0; i--) {
@@ -2281,9 +2330,10 @@ public class LodManager {
                 }
                 GL41.glBindVertexArray(0);
 
-                GL41.glDisable(GL41.GL_POLYGON_OFFSET_FILL);
+                GLRenderer.disableState(State.POLYGON_OFFSET_FILL);
                 GLRenderer.setDepthMask(true);
                 GLRenderer.disableState(State.BLEND);
+                GL41.glUseProgram(0);
                 GLRenderer.popFrame();
             }
         }

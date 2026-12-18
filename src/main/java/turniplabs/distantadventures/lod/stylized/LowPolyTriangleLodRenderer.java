@@ -1,5 +1,7 @@
 package turniplabs.distantadventures.lod.stylized;
 
+import net.minecraft.client.option.GameSettings;
+import net.minecraft.client.render.LightmapHelper;
 import net.minecraft.client.render.camera.ICamera;
 import net.minecraft.client.render.culling.CameraFrustum;
 import net.minecraft.client.render.renderer.CompareFunc;
@@ -296,6 +298,17 @@ public class LowPolyTriangleLodRenderer {
         return Math.max(-127, Math.min(127, n));
     }
 
+    /**
+     * Exact 2-ring analytical sky-visibility along a single azimuth ray (Horizon-Based Ambient Occlusion).
+     * Evaluates max positive tangent slope across 1-cell and 2-cell offsets -> cos^2(horizonAngle) in (0..1].
+     */
+    private static float hbaoRayVis(float h0, float h1, float h2, float invD1, float invD2) {
+        float t1 = (h1 > h0) ? (h1 - h0) * invD1 : 0.0f;
+        float t2 = (h2 > h0) ? (h2 - h0) * invD2 : 0.0f;
+        float t = (t1 > t2) ? t1 : t2;
+        return 1.0f / (1.0f + t * t);
+    }
+
     private static byte clamp255(float v) {
         int n = Math.round(v * 255.0f);
         return (byte) Math.max(0, Math.min(255, n));
@@ -483,9 +496,13 @@ public class LowPolyTriangleLodRenderer {
             System.arraycopy(tmpSc, 0, wScorched, 0, total);
         }
 
-        // 3. Compute exact smooth vertex normals across [HALO .. HALO + gridN] using finite central differences
-        // (100% continuous & bit-for-bit identical on shared edges of neighboring patches!)
+        // 3. Compute exact smooth vertex normals + 2-ring HBAO across [HALO .. HALO + gridN]
+        // (100% continuous & bit-for-bit identical on shared edges of neighboring patches because HALO = 2!)
         float invTwoStep = (float) (1.0 / (2.0 * cellStep));
+        float invStep1 = (float) (1.0 / Math.max(1.0, cellStep));
+        float invStep1Diag = invStep1 * 0.70710678f;
+        float invStep2 = invStep1 * 0.5f;
+        float invStep2Diag = invStep1Diag * 0.5f;
         int vDim = gridN + 1;
         int vertCount = vDim * vDim;
         boolean[] vertAboveSea = new boolean[vertCount];
@@ -565,6 +582,29 @@ public class LowPolyTriangleLodRenderer {
                     sn *= invS; sa *= invS; st *= invS; sc *= invS;
                 }
 
+                // 2-ring Horizon-Based Ambient Occlusion (HBAO) + 3x3 smoothed forest canopy grounding (Issue 21)
+                // Packs directly into unused aNormal.w byte -> zero extra vertex stride & zero seams across patch borders!
+                float h0 = yFine;
+                float skyVis = hbaoRayVis(h0, h[idx + 1],         h[idx + 2],         invStep1,     invStep2)
+                             + hbaoRayVis(h0, h[idx - 1],         h[idx - 2],         invStep1,     invStep2)
+                             + hbaoRayVis(h0, h[idx + S],         h[idx + 2 * S],     invStep1,     invStep2)
+                             + hbaoRayVis(h0, h[idx - S],         h[idx - 2 * S],     invStep1,     invStep2)
+                             + hbaoRayVis(h0, h[idx + S + 1],     h[idx + 2 * S + 2], invStep1Diag, invStep2Diag)
+                             + hbaoRayVis(h0, h[idx + S - 1],     h[idx + 2 * S - 2], invStep1Diag, invStep2Diag)
+                             + hbaoRayVis(h0, h[idx - S + 1],     h[idx - 2 * S + 2], invStep1Diag, invStep2Diag)
+                             + hbaoRayVis(h0, h[idx - S - 1],     h[idx - 2 * S - 2], invStep1Diag, invStep2Diag);
+                skyVis *= 0.125f;
+
+                int forestCnt = 0;
+                for (int oz = -1; oz <= 1; oz++) {
+                    int rOff = idx + oz * S;
+                    if (land[rOff - 1] && FastTerrainSampler.isForestBiome(biomes[rOff - 1])) forestCnt++;
+                    if (land[rOff]     && FastTerrainSampler.isForestBiome(biomes[rOff]))     forestCnt++;
+                    if (land[rOff + 1] && FastTerrainSampler.isForestBiome(biomes[rOff + 1])) forestCnt++;
+                }
+                float canopyAo = 1.0f - 0.07f * (forestCnt * (1.0f / 9.0f));
+                float vertexAo = Math.max(0.55f, Math.min(1.0f, skyVis * canopyAo));
+
                 // Loc 0: vec4 aPosCoarse (16 bytes)
                 vertBuf.putFloat(wx);
                 vertBuf.putFloat(yFine);
@@ -575,11 +615,11 @@ public class LowPolyTriangleLodRenderer {
                 vertBuf.put((byte) ((gCol >> 8) & 0xFF));
                 vertBuf.put((byte) (gCol & 0xFF));
                 vertBuf.put((byte) (edgeFlags & 0xFF));
-                // Loc 2: byte4 aNormal (4 bytes: smooth shared vertex normal)
+                // Loc 2: byte4 aNormal (4 bytes: smooth shared vertex normal + packed HBAO/canopy AO in w)
                 vertBuf.put((byte) clamp127(nx));
                 vertBuf.put((byte) clamp127(ny));
                 vertBuf.put((byte) clamp127(nz));
-                vertBuf.put((byte) 0);
+                vertBuf.put((byte) clamp127(vertexAo));
                 // Loc 3: ubyte4 aMatWeights (4 bytes: snow, sand, stone, scorched)
                 vertBuf.put(clamp255(sn));
                 vertBuf.put(clamp255(sa));
@@ -889,7 +929,7 @@ public class LowPolyTriangleLodRenderer {
     private void updateAndBindVoxelReadyTexture(double camX, double camZ, double vanillaRadius, DistantAdventuresConfig cfg) {
         if (voxelReadyTex == 0) {
             voxelReadyTex = GL41.glGenTextures();
-            GL41.glActiveTexture(GL41.GL_TEXTURE2);
+            GL41.glActiveTexture(GL41.GL_TEXTURE5);
             GL41.glBindTexture(GL41.GL_TEXTURE_2D, voxelReadyTex);
             GL41.glTexParameteri(GL41.GL_TEXTURE_2D, GL41.GL_TEXTURE_MIN_FILTER, GL41.GL_LINEAR);
             GL41.glTexParameteri(GL41.GL_TEXTURE_2D, GL41.GL_TEXTURE_MAG_FILTER, GL41.GL_LINEAR);
@@ -901,6 +941,8 @@ public class LowPolyTriangleLodRenderer {
             voxelReadyBuf.flip();
             GL41.glTexImage2D(GL41.GL_TEXTURE_2D, 0, GL41.GL_R8, READY_GRID_SIZE, READY_GRID_SIZE, 0,
                     GL41.GL_RED, GL41.GL_UNSIGNED_BYTE, voxelReadyBuf);
+            GL41.glPixelStorei(GL41.GL_UNPACK_ALIGNMENT, 4);
+            GL41.glActiveTexture(GL41.GL_TEXTURE0);
         }
 
         long nowMs = System.currentTimeMillis();
@@ -978,11 +1020,12 @@ public class LowPolyTriangleLodRenderer {
         voxelReadyBuf.flip();
         this.voxelReadyAnimating = anyAnimating;
 
-        GL41.glActiveTexture(GL41.GL_TEXTURE2);
+        GL41.glActiveTexture(GL41.GL_TEXTURE5);
         GL41.glBindTexture(GL41.GL_TEXTURE_2D, voxelReadyTex);
         GL41.glPixelStorei(GL41.GL_UNPACK_ALIGNMENT, 1);
         GL41.glTexSubImage2D(GL41.GL_TEXTURE_2D, 0, 0, 0, READY_GRID_SIZE, READY_GRID_SIZE,
                 GL41.GL_RED, GL41.GL_UNSIGNED_BYTE, voxelReadyBuf);
+        GL41.glPixelStorei(GL41.GL_UNPACK_ALIGNMENT, 4);
         GL41.glActiveTexture(GL41.GL_TEXTURE0);
     }
 
@@ -1121,10 +1164,25 @@ public class LowPolyTriangleLodRenderer {
         GLRenderer.globalSetUniforms(shader);
 
         shader.bindAtlasAndTextureBounds();
+        LightmapHelper lmHelper = LightmapHelper.instance;
+        boolean hasLm = (lmHelper != null && lmHelper.lightmapTexture > 0);
+        if (hasLm) {
+            GL41.glActiveTexture(GL41.GL_TEXTURE1);
+            GL41.glBindTexture(GL41.GL_TEXTURE_2D, lmHelper.lightmapTexture);
+            shader.uniformInt("uLightMap", 1);
+            GL41.glActiveTexture(GL41.GL_TEXTURE0);
+        }
+        shader.uniformInt("uHasLightMap", hasLm ? 1 : 0);
+        boolean smoothLightingOn = GameSettings.AMBIENT_OCCLUSION != null
+                && Boolean.TRUE.equals(GameSettings.AMBIENT_OCCLUSION.value);
+        shader.uniformInt("uSmoothLighting", smoothLightingOn ? 1 : 0);
+        shader.uniformInt("uDynamicDayNight", cfg.dynamicDayNightLighting ? 1 : 0);
+        shader.uniformFloat("uLodBrightness", cfg.lodBrightness);
+
         if (voxelsActive && voxelReadyTex != 0) {
-            GL41.glActiveTexture(GL41.GL_TEXTURE2);
+            GL41.glActiveTexture(GL41.GL_TEXTURE5);
             GL41.glBindTexture(GL41.GL_TEXTURE_2D, voxelReadyTex);
-            shader.uniformInt("uVoxelReadyTex", 2);
+            shader.uniformInt("uVoxelReadyTex", 5);
             shader.uniformVec2f("uReadyOrigin", (float) readyOriginRx, (float) readyOriginRz);
             shader.uniformInt("uHasVoxelReadyTex", 1);
             GL41.glActiveTexture(GL41.GL_TEXTURE0);
@@ -1142,8 +1200,8 @@ public class LowPolyTriangleLodRenderer {
         float undergroundAlpha = LodManager.getInstance().getUndergroundVisibility();
         shader.uniformVec4f("uColor", lightRgb[0], lightRgb[1], lightRgb[2], undergroundAlpha);
 
-        GL41.glEnable(GL41.GL_POLYGON_OFFSET_FILL);
-        GL41.glPolygonOffset(3.0f, 3.0f);
+        GLRenderer.enableState(State.POLYGON_OFFSET_FILL);
+        GLRenderer.setPolygonOffset(3.0f, 3.0f);
 
         // Precompute squared patch distances ONCE before sorting (avoids O(N log N) center math inside comparator!)
         for (int i = 0, n = selectedPatches.size(); i < n; i++) {
@@ -1207,7 +1265,7 @@ public class LowPolyTriangleLodRenderer {
         }
 
         GL41.glBindVertexArray(0);
-        GL41.glDisable(GL41.GL_POLYGON_OFFSET_FILL);
+        GLRenderer.disableState(State.POLYGON_OFFSET_FILL);
 
         // Render instanced 2D camera-facing sapling billboard trees on visible Low-Poly patches!
         if (cfg.billboardTreeLods && !visiblePatchesThisFrame.isEmpty()) {
@@ -1220,9 +1278,9 @@ public class LowPolyTriangleLodRenderer {
                 treeShader.bindAtlasAndSaplingBounds();
                 treeShader.uniformInt("uMode", 0);
                 if (voxelsActive && voxelReadyTex != 0) {
-                    GL41.glActiveTexture(GL41.GL_TEXTURE2);
+                    GL41.glActiveTexture(GL41.GL_TEXTURE5);
                     GL41.glBindTexture(GL41.GL_TEXTURE_2D, voxelReadyTex);
-                    treeShader.uniformInt("uVoxelReadyTex", 2);
+                    treeShader.uniformInt("uVoxelReadyTex", 5);
                     treeShader.uniformVec2f("uReadyOrigin", (float) readyOriginRx, (float) readyOriginRz);
                     treeShader.uniformInt("uHasVoxelReadyTex", 1);
                     GL41.glActiveTexture(GL41.GL_TEXTURE0);
@@ -1259,6 +1317,7 @@ public class LowPolyTriangleLodRenderer {
         this.lastRenderedVertexCount = totalVertsDrawn;
 
         GLRenderer.modelM4f().identity();
+        GL41.glUseProgram(0);
         GLRenderer.popFrame();
     }
 

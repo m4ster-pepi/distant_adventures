@@ -47,7 +47,7 @@ public class LowPolyTriangleLodShader extends Shader {
             "#version 410 core\n" +
             "layout (location = 0) in vec4 aPosCoarse;\n" +   // xyz: fine world pos, w: coarse parent Y
             "layout (location = 1) in vec4 aColor;\n" +       // rgb: pure BTA biome grass tint, a: packed edgeFlags (bits 0..3 = N/S/W/E)
-            "layout (location = 2) in vec4 aNormal;\n" +      // xyz: smooth averaged vertex normal
+            "layout (location = 2) in vec4 aNormal;\n" +      // xyz: smooth averaged vertex normal, w: packed HBAO/canopy AO [0.55..1.0]
             "layout (location = 3) in vec4 aMatWeights;\n" +  // x: snow, y: sand, z: stone, w: scorched (grass = 1 - sum)
             "\n" +
             "out vec3 vColor;\n" +
@@ -56,6 +56,7 @@ public class LowPolyTriangleLodShader extends Shader {
             "out vec3 vEyePos;\n" +
             "out vec4 vMatWeights;\n" +
             "out vec3 vSmoothNormal;\n" +
+            "out float vTerrainAo;\n" +
             "\n" +
             "uniform mat4 model;\n" +
             "uniform sampler2D uVoxelReadyTex;\n" +
@@ -138,6 +139,7 @@ public class LowPolyTriangleLodShader extends Shader {
             "    vEyePos = eyePos.xyz;\n" +
             "    vMatWeights = aMatWeights;\n" +
             "    vSmoothNormal = normalize(length(aNormal.xyz) > 0.001 ? aNormal.xyz : vec3(0.0, 1.0, 0.0));\n" +
+            "    vTerrainAo = (aNormal.w > 0.01) ? clamp(aNormal.w, 0.50, 1.0) : 1.0;\n" +
             "}\n";
 
     private static final String FSH_SOURCE =
@@ -150,8 +152,14 @@ public class LowPolyTriangleLodShader extends Shader {
             "in vec3 vEyePos;\n" +
             "in vec4 vMatWeights;\n" +
             "in vec3 vSmoothNormal;\n" +
+            "in float vTerrainAo;\n" +
             "\n" +
             "uniform sampler2D uTerrainTexture;\n" +
+            "uniform sampler2D uLightMap;\n" +
+            "uniform int uHasLightMap;\n" +
+            "uniform int uSmoothLighting;\n" +
+            "uniform int uDynamicDayNight;\n" +
+            "uniform float uLodBrightness;\n" +
             "uniform vec4 uGrassTexBounds;\n" +
             "uniform vec4 uSnowTexBounds;\n" +
             "uniform vec4 uSandTexBounds;\n" +
@@ -306,14 +314,30 @@ public class LowPolyTriangleLodShader extends Shader {
             "        }\n" +
             "    }\n" +
             "\n" +
-            "    // Softly faceted directional slope lighting\n" +
-            "    vec3 geomCross = cross(dFdx(vWorldPos), dFdy(vWorldPos));\n" +
-            "    vec3 flatN = (dot(geomCross, geomCross) > 1e-8) ? normalize(geomCross) : sn;\n" +
-            "    if (flatN.y < 0.0) flatN = -flatN;\n" +
-            "    vec3 lightN = normalize(mix(sn, flatN, 0.35));\n" +
-            "    float sunDot = dot(lightN, normalize(vec3(0.32, 0.88, -0.35)));\n" +
-            "    float slopeShade = clamp(0.62 + 0.38 * sunDot, 0.48, 1.0);\n" +
-            "    vec3 rgb = albedo * slopeShade * uColor.rgb;\n" +
+            "    // BTA Voxel-Parity Lighting (Issue 21):\n" +
+            "    // 1. Macroscopic voxel-staircase cardinal face shading (+Y=1.0, ±Z=0.80, ±X=0.60) from pure smooth normals\n" +
+            "    //    (eliminates artificial triangle faceting & fixed-sun contrast mismatch against Voxel LODs!)\n" +
+            "    vec3 an = abs(sn);\n" +
+            "    float sumN = max(0.0001, an.x + an.y + an.z);\n" +
+            "    float axisShade = (an.y * 1.0 + an.z * 0.80 + an.x * 0.60) / sumN;\n" +
+            "\n" +
+            "    // 2. Smooth-lighting-aware 2-ring Terrain HBAO + Forest Canopy Grounding (packed in aNormal.w)\n" +
+            "    float aoFactor = (uSmoothLighting != 0)\n" +
+            "            ? mix(0.70, 1.0, clamp((vTerrainAo - 0.55) / 0.45, 0.0, 1.0))\n" +
+            "            : 1.0;\n" +
+            "\n" +
+            "    // 3. Live BTA 16x16 Lightmap sampling (authentic dusk/dawn/night color temperature in shaded valleys)\n" +
+            "    float skyEff = mix(13.0, 15.0, aoFactor);\n" +
+            "    vec3 lightRgb;\n" +
+            "    if (uDynamicDayNight != 0 && uHasLightMap != 0) {\n" +
+            "        vec2 lmUv = vec2(0.5 / 16.0, (skyEff + 0.5) / 16.0);\n" +
+            "        lightRgb = textureLod(uLightMap, lmUv, 0.0).rgb * uLodBrightness;\n" +
+            "    } else if (uDynamicDayNight != 0) {\n" +
+            "        lightRgb = uColor.rgb;\n" +
+            "    } else {\n" +
+            "        lightRgb = vec3(uLodBrightness);\n" +
+            "    }\n" +
+            "    vec3 rgb = albedo * axisShade * aoFactor * lightRgb;\n" +
             "\n" +
             "    // Coherent 3D eye-space fog matching vanilla BTA terrain, Voxel LODs, Ocean LODs, and Multiplanes\n" +
             "    float fogDist = length(vEyePos);\n" +
